@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import date
 from io import BytesIO
 from io import StringIO
@@ -210,6 +211,15 @@ def sum_column(df: pd.DataFrame, column: str) -> float:
     return float(pd.to_numeric(df[column], errors="coerce").fillna(0).sum())
 
 
+def round_to_whole_dollar(value: float | int) -> int:
+    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def round_numeric_series_to_whole_dollar(series: pd.Series) -> pd.Series:
+    numeric = pd.to_numeric(series, errors="coerce")
+    return numeric.apply(lambda x: round_to_whole_dollar(x) if pd.notna(x) else x)
+
+
 def infer_total_deductions(tables: dict[str, pd.DataFrame], mileage_rate: float) -> float:
     compensation = tables["compensation"]
     vehicle = tables["vehicle"]
@@ -286,13 +296,16 @@ def compute_schedule_l(balance_sheet: pd.DataFrame) -> pd.DataFrame:
     liab_beg, liab_end = totals(["liab"])
     eq_beg, eq_end = totals(["equity", "capital", "retained"])
 
-    return pd.DataFrame(
+    schedule_l = pd.DataFrame(
         {
             "Schedule L Category": ["Total Assets", "Total Liabilities", "Total Equity"],
             "Beginning Balance": [assets_beg, liab_beg, eq_beg],
             "Ending Balance": [assets_end, liab_end, eq_end],
         }
     )
+    schedule_l["Beginning Balance"] = round_numeric_series_to_whole_dollar(schedule_l["Beginning Balance"])
+    schedule_l["Ending Balance"] = round_numeric_series_to_whole_dollar(schedule_l["Ending Balance"])
+    return schedule_l
 
 
 def compute_schedule_m1(book_income: float, tax_income: float, adjustments: pd.DataFrame) -> pd.DataFrame:
@@ -308,7 +321,7 @@ def compute_schedule_m1(book_income: float, tax_income: float, adjustments: pd.D
 
     reconciled_tax_income = book_income + additions - subtractions
 
-    return pd.DataFrame(
+    schedule_m1 = pd.DataFrame(
         {
             "Schedule M-1 Line": [
                 "Book income (loss)",
@@ -328,6 +341,8 @@ def compute_schedule_m1(book_income: float, tax_income: float, adjustments: pd.D
             ],
         }
     )
+    schedule_m1["Amount"] = round_numeric_series_to_whole_dollar(schedule_m1["Amount"])
+    return schedule_m1
 
 
 def compute_schedule_m2(owners: pd.DataFrame, equity_begin: float, equity_end: float) -> pd.DataFrame:
@@ -335,7 +350,7 @@ def compute_schedule_m2(owners: pd.DataFrame, equity_begin: float, equity_end: f
     distributions = sum_column(owners, "Distributions")
     beginning_capital = sum_column(owners, "Beginning Capital")
 
-    return pd.DataFrame(
+    schedule_m2 = pd.DataFrame(
         {
             "Schedule M-2 Line": [
                 "Beginning balance per owners table",
@@ -357,6 +372,8 @@ def compute_schedule_m2(owners: pd.DataFrame, equity_begin: float, equity_end: f
             ],
         }
     )
+    schedule_m2["Amount"] = round_numeric_series_to_whole_dollar(schedule_m2["Amount"])
+    return schedule_m2
 
 
 def compute_k1_allocations(owners: pd.DataFrame, ordinary_income: float, interest_income: float, dividend_income: float, capital_gains: float) -> pd.DataFrame:
@@ -386,6 +403,11 @@ def compute_k1_allocations(owners: pd.DataFrame, ordinary_income: float, interes
     out["Interest Income Allocation"] = out["Alloc %"] * interest_income
     out["Dividend Allocation"] = out["Alloc %"] * dividend_income
     out["Capital Gain Allocation"] = out["Alloc %"] * capital_gains
+
+    out["Ordinary Income Allocation"] = round_numeric_series_to_whole_dollar(out["Ordinary Income Allocation"])
+    out["Interest Income Allocation"] = round_numeric_series_to_whole_dollar(out["Interest Income Allocation"])
+    out["Dividend Allocation"] = round_numeric_series_to_whole_dollar(out["Dividend Allocation"])
+    out["Capital Gain Allocation"] = round_numeric_series_to_whole_dollar(out["Capital Gain Allocation"])
 
     return out[
         [
@@ -457,6 +479,15 @@ def calculate_tax_outputs() -> dict[str, pd.DataFrame]:
         entity_tax_rate = 0.0
         entity_tax = 0.0
 
+    total_income = round_to_whole_dollar(total_income)
+    total_deductions = round_to_whole_dollar(total_deductions)
+    ordinary_income = round_to_whole_dollar(ordinary_income)
+    taxable_income = round_to_whole_dollar(taxable_income)
+    interest_income = round_to_whole_dollar(interest_income)
+    dividend_income = round_to_whole_dollar(dividend_income)
+    capital_gains_total = round_to_whole_dollar(capital_gains_total)
+    entity_tax = round_to_whole_dollar(entity_tax)
+
     primary_form = pd.DataFrame(
         {
             "Field": [
@@ -484,6 +515,18 @@ def calculate_tax_outputs() -> dict[str, pd.DataFrame]:
                 entity_tax,
             ],
         }
+    )
+
+    monetary_fields = [
+        "Total Income",
+        "Total Deductions",
+        "Ordinary Income (Loss)",
+        "Taxable Income",
+        "Estimated Entity Tax",
+    ]
+    monetary_mask = primary_form["Field"].isin(monetary_fields)
+    primary_form.loc[monetary_mask, "Value"] = round_numeric_series_to_whole_dollar(
+        primary_form.loc[monetary_mask, "Value"]
     )
 
     return {
@@ -685,11 +728,11 @@ def render_summary() -> None:
         total_capital_gains = 0.0
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Net Transactions", f"${total_tx:,.2f}")
-    c2.metric("Gross Wages", f"${total_wages:,.2f}")
-    c3.metric("Interest Income", f"${total_interest:,.2f}")
-    c4.metric("Dividend Income", f"${total_dividends:,.2f}")
-    c5.metric("Capital Gains", f"${total_capital_gains:,.2f}")
+    c1.metric("Net Transactions", f"${round_to_whole_dollar(total_tx):,.0f}")
+    c2.metric("Gross Wages", f"${round_to_whole_dollar(total_wages):,.0f}")
+    c3.metric("Interest Income", f"${round_to_whole_dollar(total_interest):,.0f}")
+    c4.metric("Dividend Income", f"${round_to_whole_dollar(total_dividends):,.0f}")
+    c5.metric("Capital Gains", f"${round_to_whole_dollar(total_capital_gains):,.0f}")
 
     st.caption(
         "This snapshot is a worksheet-level summary. Review with a tax professional before filing returns."
