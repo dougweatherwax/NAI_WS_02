@@ -136,6 +136,28 @@ TABLE_SCHEMAS = {
         },
         "help": "Year-end balances for assets, liabilities, and equity.",
     },
+    "owners": {
+        "title": "Partners / Shareholders",
+        "columns": {
+            "Owner Name": pd.Series(dtype="str"),
+            "Owner Type": pd.Series(dtype="str"),
+            "Tax ID": pd.Series(dtype="str"),
+            "Ownership %": pd.Series(dtype="float"),
+            "Beginning Capital": pd.Series(dtype="float"),
+            "Contributions": pd.Series(dtype="float"),
+            "Distributions": pd.Series(dtype="float"),
+        },
+        "help": "Ownership and capital activity used for K-1 and Schedule M-2 style rollforwards.",
+    },
+    "schedule_m_adjustments": {
+        "title": "Schedule M Adjustments",
+        "columns": {
+            "Description": pd.Series(dtype="str"),
+            "Type": pd.Series(dtype="str"),
+            "Amount": pd.Series(dtype="float"),
+        },
+        "help": "For M-1 reconciliation entries. Use Type = Addition or Subtraction.",
+    },
 }
 
 
@@ -180,6 +202,306 @@ def parse_uploaded_table(uploaded_file, table_key: str, excel_sheet: str) -> pd.
 
     normalized = coerce_to_schema(source_df, table_key)
     return normalized.dropna(how="all")
+
+
+def sum_column(df: pd.DataFrame, column: str) -> float:
+    if column not in df.columns:
+        return 0.0
+    return float(pd.to_numeric(df[column], errors="coerce").fillna(0).sum())
+
+
+def infer_total_deductions(tables: dict[str, pd.DataFrame], mileage_rate: float) -> float:
+    compensation = tables["compensation"]
+    vehicle = tables["vehicle"]
+    home_office = tables["home_office"]
+    assets = tables["assets"]
+
+    comp_total = (
+        sum_column(compensation, "Gross Wages")
+        + sum_column(compensation, "Employer Payroll Tax")
+        + sum_column(compensation, "Benefits")
+    )
+
+    vehicle_total = (
+        sum_column(vehicle, "Business Miles") * mileage_rate
+        + sum_column(vehicle, "Parking & Tolls")
+    )
+
+    home_office_total = 0.0
+    for _, row in home_office.iterrows():
+        home_sq = pd.to_numeric(row.get("Home Sq Ft"), errors="coerce")
+        office_sq = pd.to_numeric(row.get("Office Sq Ft"), errors="coerce")
+        alloc = 0.0
+        if pd.notna(home_sq) and pd.notna(office_sq) and home_sq > 0:
+            alloc = float(office_sq / home_sq)
+
+        eligible_costs = (
+            pd.to_numeric(row.get("Rent/Mortgage"), errors="coerce")
+            + pd.to_numeric(row.get("Utilities"), errors="coerce")
+            + pd.to_numeric(row.get("Insurance"), errors="coerce")
+            + pd.to_numeric(row.get("Repairs/Maintenance"), errors="coerce")
+            + pd.to_numeric(row.get("Property Tax"), errors="coerce")
+        )
+        home_office_total += float(pd.to_numeric(eligible_costs, errors="coerce") if pd.notna(eligible_costs) else 0) * alloc
+
+    depreciation_total = 0.0
+    for _, row in assets.iterrows():
+        cost_basis = pd.to_numeric(row.get("Cost Basis"), errors="coerce")
+        section_179 = pd.to_numeric(row.get("Section 179"), errors="coerce")
+        bonus_dep = pd.to_numeric(row.get("Bonus Depreciation"), errors="coerce")
+        life = pd.to_numeric(row.get("Recovery Life (Years)"), errors="coerce")
+
+        cost_basis = float(cost_basis) if pd.notna(cost_basis) else 0.0
+        section_179 = float(section_179) if pd.notna(section_179) else 0.0
+        bonus_dep = float(bonus_dep) if pd.notna(bonus_dep) else 0.0
+        life = float(life) if pd.notna(life) else 0.0
+
+        depreciable_basis = max(0.0, cost_basis - section_179 - bonus_dep)
+        annual_dep = depreciable_basis / life if life > 0 else 0.0
+        depreciation_total += section_179 + bonus_dep + annual_dep
+
+    return comp_total + vehicle_total + home_office_total + depreciation_total
+
+
+def compute_schedule_l(balance_sheet: pd.DataFrame) -> pd.DataFrame:
+    if balance_sheet.empty:
+        return pd.DataFrame(
+            {
+                "Schedule L Category": ["Total Assets", "Total Liabilities", "Total Equity"],
+                "Beginning Balance": [0.0, 0.0, 0.0],
+                "Ending Balance": [0.0, 0.0, 0.0],
+            }
+        )
+
+    bs = balance_sheet.copy()
+    bs["Account Type"] = bs["Account Type"].astype("string").str.lower().fillna("")
+    bs["Beginning Balance"] = pd.to_numeric(bs["Beginning Balance"], errors="coerce").fillna(0)
+    bs["Ending Balance"] = pd.to_numeric(bs["Ending Balance"], errors="coerce").fillna(0)
+
+    def totals(match_terms: list[str]) -> tuple[float, float]:
+        mask = bs["Account Type"].apply(lambda x: any(term in x for term in match_terms))
+        return float(bs.loc[mask, "Beginning Balance"].sum()), float(bs.loc[mask, "Ending Balance"].sum())
+
+    assets_beg, assets_end = totals(["asset"])
+    liab_beg, liab_end = totals(["liab"])
+    eq_beg, eq_end = totals(["equity", "capital", "retained"])
+
+    return pd.DataFrame(
+        {
+            "Schedule L Category": ["Total Assets", "Total Liabilities", "Total Equity"],
+            "Beginning Balance": [assets_beg, liab_beg, eq_beg],
+            "Ending Balance": [assets_end, liab_end, eq_end],
+        }
+    )
+
+
+def compute_schedule_m1(book_income: float, tax_income: float, adjustments: pd.DataFrame) -> pd.DataFrame:
+    if adjustments.empty:
+        additions = 0.0
+        subtractions = 0.0
+    else:
+        adj = adjustments.copy()
+        adj["Type"] = adj["Type"].astype("string").str.lower().fillna("")
+        adj["Amount"] = pd.to_numeric(adj["Amount"], errors="coerce").fillna(0)
+        additions = float(adj.loc[adj["Type"].str.contains("addition"), "Amount"].sum())
+        subtractions = float(adj.loc[adj["Type"].str.contains("subtraction"), "Amount"].sum())
+
+    reconciled_tax_income = book_income + additions - subtractions
+
+    return pd.DataFrame(
+        {
+            "Schedule M-1 Line": [
+                "Book income (loss)",
+                "Additions",
+                "Subtractions",
+                "Reconciled tax income",
+                "Computed tax income",
+                "Reconciliation difference",
+            ],
+            "Amount": [
+                book_income,
+                additions,
+                subtractions,
+                reconciled_tax_income,
+                tax_income,
+                reconciled_tax_income - tax_income,
+            ],
+        }
+    )
+
+
+def compute_schedule_m2(owners: pd.DataFrame, equity_begin: float, equity_end: float) -> pd.DataFrame:
+    contributions = sum_column(owners, "Contributions")
+    distributions = sum_column(owners, "Distributions")
+    beginning_capital = sum_column(owners, "Beginning Capital")
+
+    return pd.DataFrame(
+        {
+            "Schedule M-2 Line": [
+                "Beginning balance per owners table",
+                "Contributions",
+                "Distributions",
+                "Ending balance per owners rollforward",
+                "Beginning equity per Schedule L",
+                "Ending equity per Schedule L",
+                "Difference (owners ending - Schedule L ending)",
+            ],
+            "Amount": [
+                beginning_capital,
+                contributions,
+                distributions,
+                beginning_capital + contributions - distributions,
+                equity_begin,
+                equity_end,
+                (beginning_capital + contributions - distributions) - equity_end,
+            ],
+        }
+    )
+
+
+def compute_k1_allocations(owners: pd.DataFrame, ordinary_income: float, interest_income: float, dividend_income: float, capital_gains: float) -> pd.DataFrame:
+    if owners.empty:
+        return pd.DataFrame(
+            columns=[
+                "Owner Name",
+                "Owner Type",
+                "Tax ID",
+                "Ownership %",
+                "Ordinary Income Allocation",
+                "Interest Income Allocation",
+                "Dividend Allocation",
+                "Capital Gain Allocation",
+            ]
+        )
+
+    out = owners.copy()
+    out["Ownership %"] = pd.to_numeric(out["Ownership %"], errors="coerce").fillna(0)
+    total_pct = float(out["Ownership %"].sum())
+    if total_pct > 0:
+        out["Alloc %"] = out["Ownership %"] / total_pct
+    else:
+        out["Alloc %"] = 0.0
+
+    out["Ordinary Income Allocation"] = out["Alloc %"] * ordinary_income
+    out["Interest Income Allocation"] = out["Alloc %"] * interest_income
+    out["Dividend Allocation"] = out["Alloc %"] * dividend_income
+    out["Capital Gain Allocation"] = out["Alloc %"] * capital_gains
+
+    return out[
+        [
+            "Owner Name",
+            "Owner Type",
+            "Tax ID",
+            "Ownership %",
+            "Ordinary Income Allocation",
+            "Interest Income Allocation",
+            "Dividend Allocation",
+            "Capital Gain Allocation",
+        ]
+    ]
+
+
+def calculate_tax_outputs() -> dict[str, pd.DataFrame]:
+    tables = st.session_state.tables
+    entity = st.session_state.profile["entity_type"]
+    return_form = ENTITY_OPTIONS[entity]["form"]
+    mileage_rate = float(st.session_state.get("mileage_rate", 0.67))
+
+    transactions_total = sum_column(tables["transactions"], "Amount")
+    interest_income = sum_column(tables["interest_income"], "Amount")
+    dividend_income = sum_column(tables["dividend_income"], "Amount")
+
+    capital_gains_df = tables["capital_gains"].copy()
+    if capital_gains_df.empty:
+        capital_gains_total = 0.0
+    else:
+        capital_gains_total = float(
+            (
+                pd.to_numeric(capital_gains_df["Sales Proceeds"], errors="coerce").fillna(0)
+                - pd.to_numeric(capital_gains_df["Cost Basis"], errors="coerce").fillna(0)
+                + pd.to_numeric(capital_gains_df["Adjustment"], errors="coerce").fillna(0)
+            ).sum()
+        )
+
+    total_income = transactions_total + interest_income + dividend_income + capital_gains_total
+    total_deductions = infer_total_deductions(tables, mileage_rate)
+    ordinary_income = total_income - total_deductions
+    taxable_income = max(0.0, ordinary_income)
+
+    schedule_l = compute_schedule_l(tables["balance_sheet"])
+    equity_begin = float(
+        schedule_l.loc[schedule_l["Schedule L Category"] == "Total Equity", "Beginning Balance"].sum()
+    )
+    equity_end = float(
+        schedule_l.loc[schedule_l["Schedule L Category"] == "Total Equity", "Ending Balance"].sum()
+    )
+
+    schedule_m1 = compute_schedule_m1(ordinary_income, taxable_income, tables["schedule_m_adjustments"])
+    schedule_m2 = compute_schedule_m2(tables["owners"], equity_begin, equity_end)
+
+    if return_form in ["1065", "1120-S"]:
+        k1 = compute_k1_allocations(
+            tables["owners"],
+            ordinary_income,
+            interest_income,
+            dividend_income,
+            capital_gains_total,
+        )
+    else:
+        k1 = pd.DataFrame({"Notice": ["Form 1120 does not issue Schedule K-1."]})
+
+    if return_form == "1120":
+        entity_tax_rate = 0.21
+        entity_tax = taxable_income * entity_tax_rate
+    else:
+        entity_tax_rate = 0.0
+        entity_tax = 0.0
+
+    primary_form = pd.DataFrame(
+        {
+            "Field": [
+                "Return Type",
+                "Business Name",
+                "EIN",
+                "Tax Year",
+                "Total Income",
+                "Total Deductions",
+                "Ordinary Income (Loss)",
+                "Taxable Income",
+                "Entity Tax Rate",
+                "Estimated Entity Tax",
+            ],
+            "Value": [
+                return_form,
+                st.session_state.profile["business_name"],
+                st.session_state.profile["ein"],
+                st.session_state.profile["tax_year"],
+                total_income,
+                total_deductions,
+                ordinary_income,
+                taxable_income,
+                entity_tax_rate,
+                entity_tax,
+            ],
+        }
+    )
+
+    return {
+        "form_main": primary_form,
+        "schedule_l": schedule_l,
+        "schedule_m1": schedule_m1,
+        "schedule_m2": schedule_m2,
+        "schedule_k1": k1,
+    }
+
+
+def tax_outputs_as_excel_bytes(outputs: dict[str, pd.DataFrame]) -> bytes:
+    excel_buffer = BytesIO()
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        for sheet_name, frame in outputs.items():
+            frame.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+    excel_buffer.seek(0)
+    return excel_buffer.getvalue()
 
 
 def init_state() -> None:
@@ -259,6 +581,15 @@ def render_profile() -> None:
     st.info(
         f"Target return: Form {current_entity['form']}\n\n"
         + "\n".join(f"• {note}" for note in current_entity["notes"])
+    )
+
+    st.session_state["mileage_rate"] = st.number_input(
+        "Business mileage reimbursement rate",
+        min_value=0.0,
+        max_value=5.0,
+        value=float(st.session_state.get("mileage_rate", 0.67)),
+        step=0.01,
+        help="Used for estimated vehicle deduction calculations in outputs.",
     )
 
 
@@ -396,6 +727,48 @@ def render_export_tools() -> None:
     )
 
 
+def render_tax_outputs() -> None:
+    st.subheader("Generated Tax Outputs")
+    st.caption(
+        "Creates draft calculations for Form 1065 / 1120-S / 1120 and schedules K-1, L, M-1, and M-2."
+    )
+
+    outputs = calculate_tax_outputs()
+    return_form = ENTITY_OPTIONS[st.session_state.profile["entity_type"]]["form"]
+
+    st.markdown(f"### Draft Form {return_form} Summary")
+    st.dataframe(outputs["form_main"], use_container_width=True)
+
+    st.markdown("### Schedule L")
+    st.dataframe(outputs["schedule_l"], use_container_width=True)
+
+    st.markdown("### Schedule M-1")
+    st.dataframe(outputs["schedule_m1"], use_container_width=True)
+
+    st.markdown("### Schedule M-2")
+    st.dataframe(outputs["schedule_m2"], use_container_width=True)
+
+    st.markdown("### Schedule K-1")
+    st.dataframe(outputs["schedule_k1"], use_container_width=True)
+
+    st.download_button(
+        label=f"Download draft Form {return_form} package (Excel)",
+        data=tax_outputs_as_excel_bytes(outputs),
+        file_name=f"draft_tax_outputs_{st.session_state.profile['tax_year']}_{return_form}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    st.download_button(
+        label="Download draft outputs (JSON)",
+        data=json.dumps(
+            {name: dataframe_for_export(frame) for name, frame in outputs.items()},
+            indent=2,
+        ),
+        file_name=f"draft_tax_outputs_{st.session_state.profile['tax_year']}_{return_form}.json",
+        mime="application/json",
+    )
+
+
 
 def main() -> None:
     init_state()
@@ -420,7 +793,10 @@ def main() -> None:
             "Dividend Income",
             "Capital Gains",
             "Balance Sheet",
+            "Owners",
+            "M Adjustments",
             "Export",
+            "Tax Outputs",
         ]
     )
 
@@ -443,7 +819,13 @@ def main() -> None:
     with tabs[8]:
         render_table_editor("balance_sheet")
     with tabs[9]:
+        render_table_editor("owners")
+    with tabs[10]:
+        render_table_editor("schedule_m_adjustments")
+    with tabs[11]:
         render_export_tools()
+    with tabs[12]:
+        render_tax_outputs()
 
 
 if __name__ == "__main__":
